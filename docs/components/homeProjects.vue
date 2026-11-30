@@ -189,9 +189,12 @@ onBeforeUnmount(() => {
 /* 截图可通过 --screenshot-crop 裁掉顶部状态栏，默认两张小程序原图各裁掉 144px。 */
 .project-screenshot img { display: block; width: 100%; height: auto; margin-top: var(--screenshot-crop, -11.3207547%); }
 .screenshot-zoom { position: absolute; right: 4px; bottom: 4px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--home-paper); color: var(--home-accent); box-shadow: 0 2px 6px #18251d26; font-size: 17px; line-height: 1; }
-.screenshot-preview { position: fixed; inset: auto; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 14px; background: var(--home-paper); color: var(--home-text); box-shadow: 0 18px 60px #18251d40, 0 0 0 1px var(--home-line); }
-.screenshot-preview:popover-open { animation: screenshot-enter .16s ease-out; }
-@keyframes screenshot-enter { from { opacity: 0; transform: scale(.97); } to { opacity: 1; transform: scale(1); } }
+/* 保留 popover 的顶层与显示状态，等淡出结束后再真正隐藏。 */
+.screenshot-preview { position: fixed; inset: auto; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 14px; background: var(--home-paper); color: var(--home-text); box-shadow: 0 18px 60px #18251d40, 0 0 0 1px var(--home-line); opacity: 0; transform: translateY(10px) scale(.95); pointer-events: none; transition: opacity .28s ease, transform .28s ease, display .28s allow-discrete, overlay .28s allow-discrete; }
+.screenshot-preview:popover-open { opacity: 1; transform: translateY(0) scale(1); pointer-events: auto; transition-duration: .42s; transition-timing-function: cubic-bezier(.22,.61,.36,1); }
+@starting-style {
+  .screenshot-preview:popover-open { opacity: 0; transform: translateY(10px) scale(.95); }
+}
 .project-journal { --project-angle: -1.2deg; }
 .project-journal::before { border-radius: 9px 13px 2px 5px; clip-path: polygon(0 0,100% 0,100% 98%,93% 99%,86% 98%,79% 100%,71% 98%,64% 99%,56% 98%,49% 100%,41% 98%,33% 99%,25% 98%,17% 100%,9% 98%,0 99%); }
 .project-journal::after { content: ''; top: -7px; left: 31%; width: 64px; height: 20px; background: #e6d49d99; transform: rotate(-6deg); clip-path: polygon(3% 0,97% 4%,100% 91%,96% 100%,2% 97%,0 5%); }
