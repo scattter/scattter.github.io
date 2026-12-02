@@ -1,95 +1,57 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import type { Moment, MomentUser } from '../types/moments'
 
-export type Moment = {
-  id: string
-  content: string
-  created_at: string
-  is_public: boolean
-}
+export type { Moment, MomentUser } from '../types/moments'
+export { contentLimit } from '../types/moments'
+export const isConfigured = import.meta.env.VITE_MOMENTS_ENABLED === 'true'
 
-type Database = {
-  public: {
-    Tables: {
-      moments: {
-        Row: Moment
-        Insert: Pick<Moment, 'id' | 'content' | 'is_public'>
-        Update: Pick<Moment, 'is_public'>
-        Relationships: []
-      }
-    }
-    Views: Record<string, never>
-    Functions: Record<string, never>
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
   }
 }
 
-const url = import.meta.env.VITE_SUPABASE_URL?.trim()
-const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim()
-export const ownerId = import.meta.env.VITE_SUPABASE_OWNER_ID?.trim()
-export const isConfigured = Boolean(url && key)
-export const contentLimit = 2000
-const columns = 'id, content, created_at, is_public'
-let client: SupabaseClient<Database> | undefined
-
-export function getSupabase() {
-  if (!url || !key) throw new Error('Supabase 尚未配置')
-
-  client ??= createClient<Database>(url, key, {
-    auth: {
-      flowType: 'pkce',
-      // 在页面中处理回调，才能显示失败状态并清理地址里的授权参数。
-      detectSessionInUrl: false,
-    },
+async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(url, {
+    credentials: 'same-origin', cache: 'no-store', ...options,
   })
-  return client
-}
-
-export async function listMoments(cursor?: Moment, limit = 20) {
-  let query = getSupabase()
-    .from('moments')
-    .select(columns)
-    .order('created_at', { ascending: false })
-    .order('id', { ascending: false })
-    .limit(limit + 1)
-
-  if (cursor) {
-    // 使用时间和 ID 翻页，发布新内容不会让后续分页重复或漏掉旧记录。
-    query = query.or(
-      `created_at.lt.${cursor.created_at},and(created_at.eq.${cursor.created_at},id.lt.${cursor.id})`,
-    )
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    throw new ApiError(response.status, data?.error || '请求未完成，请稍后重试。')
   }
-
-  const { data, error } = await query
-  if (error) throw error
-  return { items: data.slice(0, limit), hasMore: data.length > limit }
+  return response.json()
 }
 
-export async function publishMoment(id: string, content: string, isPublic: boolean) {
-  const { data, error } = await getSupabase()
-    .from('moments')
-    .insert({ id, content, is_public: isPublic })
-    .select(columns)
-    .single()
-
-  if (!error) return data
-  if (error.code !== '23505') throw error
-
-  // 网络中断后重试同一次发布，取回已经写入的记录，避免重复发帖。
-  const saved = await getSupabase().from('moments').select(columns).eq('id', id).single()
-  if (saved.error) throw saved.error
-  if (saved.data.is_public !== isPublic) return setMomentVisibility(id, isPublic)
-  return saved.data
+export function getSession() {
+  return requestJson<{ user: MomentUser | null }>('/api/auth/session')
 }
 
-export async function setMomentVisibility(id: string, isPublic: boolean) {
-  const { data, error } = await getSupabase()
-    .from('moments')
-    .update({ is_public: isPublic })
-    .eq('id', id)
-    .select(columns)
-    .single()
+export function logout() {
+  return requestJson<{ user: null }>('/api/auth/logout', { method: 'POST' })
+}
 
-  if (error) throw error
-  return data
+export function listMoments(cursor?: Moment, limit = 20) {
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (cursor) {
+    params.set('before', cursor.created_at)
+    params.set('before_id', cursor.id)
+  }
+  return requestJson<{ items: Moment[]; hasMore: boolean }>(`/api/moments?${params}`)
+}
+
+export function publishMoment(id: string, content: string, isPublic: boolean) {
+  return requestJson<Moment>('/api/moments', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, content, is_public: isPublic }),
+  })
+}
+
+export function setMomentVisibility(id: string, isPublic: boolean) {
+  return requestJson<Moment>(`/api/moments/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ is_public: isPublic }),
+  })
 }
 
 export async function exportMoments() {

@@ -1,12 +1,11 @@
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { User } from '@supabase/supabase-js'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
-  contentLimit, exportMoments, getSupabase, isConfigured, listMoments,
-  ownerId, publishMoment, setMomentVisibility, type Moment,
+  ApiError, contentLimit, exportMoments, getSession, isConfigured, listMoments,
+  logout, publishMoment, setMomentVisibility, type Moment, type MomentUser,
 } from '../../utils/moments'
 
 export function useMoments() {
-  const user = ref<User | null>(null)
+  const user = ref<MomentUser | null>(null)
   const moments = ref<Moment[]>([])
   const draft = ref('')
   const draftPublic = ref(false)
@@ -20,23 +19,30 @@ export function useMoments() {
   const loadError = ref('')
   const actionError = ref('')
   const notice = ref('')
-  const isOwner = computed(() => Boolean(ownerId && user.value?.id === ownerId))
+  const isOwner = computed(() => user.value?.isOwner === true)
   const contentLength = computed(() => Array.from(draft.value.trim()).length)
   const canPublish = computed(() => isOwner.value && !authBusy.value && !publishing.value
     && contentLength.value > 0 && contentLength.value <= contentLimit)
   let cursor: Moment | undefined
   let pendingPost: { id: string; content: string } | undefined
-  let unsubscribe: (() => void) | undefined
   let disposed = false
   let sessionVersion = 0
+  let authVersion = 0
+  const authKey = 'scatter:auth-change'
 
-  watch(() => user.value?.id, () => {
-    // 身份变化后重读列表，并丢弃旧请求，避免退出后重新显示私密内容。
+  function setUser(next: MomentUser | null) {
+    const changed = user.value?.id !== next?.id || user.value?.isOwner !== next?.isOwner
+    user.value = next
+    if (!changed) return false
+    // 身份变化后丢弃旧请求和私密内容，防止退出后旧响应重新填充列表。
     sessionVersion++
     moments.value = []
     cursor = undefined
     hasMore.value = true
     loading.value = false
+    publishing.value = false
+    exporting.value = false
+    updatingId.value = null
     loadError.value = ''
     notice.value = ''
     if (!isOwner.value) {
@@ -44,8 +50,54 @@ export function useMoments() {
       draftPublic.value = false
       pendingPost = undefined
     }
-    if (!authLoading.value) void loadMore()
-  })
+    return true
+  }
+
+  function notifyAuthChange(kind: 'login' | 'logout') {
+    try { window.localStorage.setItem(authKey, `${kind}:${crypto.randomUUID()}`) } catch {}
+  }
+
+  async function refreshSession() {
+    if (authBusy.value || disposed) return
+    const version = ++authVersion
+    authLoading.value = true
+    let changed = false
+    try {
+      const session = await getSession()
+      if (!disposed && version === authVersion) changed = setUser(session.user)
+    } catch {
+      if (!disposed && version === authVersion) {
+        changed = setUser(null)
+        actionError.value = '暂时无法确认登录，请稍后重试。'
+      }
+    } finally {
+      if (!disposed && version === authVersion) {
+        authLoading.value = false
+        if (changed) void loadMore()
+      }
+    }
+  }
+
+  function refreshOnFocus() {
+    if (isConfigured && !authBusy.value) void refreshSession()
+  }
+
+  function refreshOnRestore(event: PageTransitionEvent) {
+    if (!event.persisted) return
+    // 从 GitHub 返回的缓存页面仍保留跳转前的忙碌状态，需要重新确认会话。
+    authBusy.value = false
+    void refreshSession()
+  }
+
+  function syncAuth(event: StorageEvent) {
+    if (event.key !== authKey) return
+    if (event.newValue?.startsWith('logout:')) setUser(null)
+    void refreshSession().then(() => { if (!disposed && !moments.value.length) void loadMore() })
+  }
+
+  async function checkSessionError(error: unknown) {
+    if (error instanceof ApiError && (error.status === 401 || error.status === 403)) await refreshSession()
+  }
 
   async function loadMore() {
     if (!isConfigured || authLoading.value || loading.value || !hasMore.value) return
@@ -59,61 +111,24 @@ export function useMoments() {
       moments.value.push(...page.items.filter(item => !existing.has(item.id)))
       cursor = page.items[page.items.length - 1] ?? cursor
       hasMore.value = page.hasMore
-    } catch {
-      if (!disposed && version === sessionVersion) loadError.value = '暂时无法加载记录，请稍后重试。'
+    } catch (error) {
+      if (!disposed && version === sessionVersion) {
+        await checkSessionError(error)
+        if (version === sessionVersion) loadError.value = '暂时无法加载记录，请稍后重试。'
+      }
     } finally {
       if (!disposed && version === sessionVersion) loading.value = false
     }
   }
 
-  async function initAuth() {
-    const callback = new URL(window.location.href)
-    const code = callback.searchParams.get('code')
-    const hash = new URLSearchParams(callback.hash.slice(1))
-    const callbackError = callback.searchParams.has('error') || hash.has('error')
-    try {
-      const auth = getSupabase().auth
-      const { data } = auth.onAuthStateChange((_event, session) => {
-        if (disposed) return
-        user.value = session?.user ?? null
-        if (!session) {
-          draft.value = ''
-          draftPublic.value = false
-          pendingPost = undefined
-        }
-      })
-      unsubscribe = () => data.subscription.unsubscribe()
-      if (callbackError) throw new Error('OAuth callback failed')
-      const result = code ? await auth.exchangeCodeForSession(code) : await auth.getSession()
-      if (result.error) throw result.error
-      if (!disposed) user.value = result.data.session?.user ?? null
-    } catch {
-      if (!disposed) actionError.value = '登录未完成，请重新尝试。'
-    } finally {
-      if (!disposed && (code || callbackError)) {
-        for (const key of ['code', 'error', 'error_code', 'error_description']) {
-          callback.searchParams.delete(key)
-        }
-        if (hash.has('error')) callback.hash = ''
-        window.history.replaceState(window.history.state, '', callback.pathname + callback.search + callback.hash)
-      }
-      if (!disposed) authLoading.value = false
-    }
-  }
-
-  async function signIn() {
+  function signIn() {
     if (authBusy.value) return
     authBusy.value = true
     actionError.value = ''
     try {
-      const { error } = await getSupabase().auth.signInWithOAuth({
-        provider: 'github',
-        options: { redirectTo: `${window.location.origin}/moments` },
-      })
-      if (error) throw error
+      window.location.assign('/api/auth/login')
     } catch {
       actionError.value = '暂时无法登录，请稍后重试。'
-    } finally {
       authBusy.value = false
     }
   }
@@ -121,15 +136,23 @@ export function useMoments() {
   async function signOut() {
     if (authBusy.value) return
     authBusy.value = true
+    authVersion++
     actionError.value = ''
     notice.value = ''
     try {
-      const { error } = await getSupabase().auth.signOut({ scope: 'local' })
-      if (error) throw error
+      await logout()
+      if (disposed) return
+      setUser(null)
+      notifyAuthChange('logout')
+      authLoading.value = false
+      void loadMore()
     } catch {
-      actionError.value = '退出未完成，请稍后重试。'
+      if (!disposed) actionError.value = '退出未完成，请稍后重试。'
     } finally {
-      authBusy.value = false
+      if (!disposed) {
+        authBusy.value = false
+        authLoading.value = false
+      }
     }
   }
 
@@ -149,10 +172,14 @@ export function useMoments() {
       draftPublic.value = false
       pendingPost = undefined
       notice.value = '已发布。'
-    } catch {
-      if (!disposed && version === sessionVersion) actionError.value = '发布未完成，内容已保留，请重试。'
+    } catch (error) {
+      if (!disposed && version === sessionVersion) {
+        await checkSessionError(error)
+        if (!disposed) actionError.value = error instanceof ApiError && error.status === 401
+          ? '登录已过期，请重新登录。' : '发布未完成，内容已保留，请重试。'
+      }
     } finally {
-      if (!disposed) publishing.value = false
+      if (!disposed && version === sessionVersion) publishing.value = false
     }
   }
 
@@ -167,10 +194,13 @@ export function useMoments() {
       if (disposed || version !== sessionVersion) return
       moments.value = moments.value.map(item => item.id === saved.id ? saved : item)
       notice.value = saved.is_public ? '已设为公开。' : '已设为私密。'
-    } catch {
-      if (!disposed && version === sessionVersion) actionError.value = '状态保存未完成，请重试。'
+    } catch (error) {
+      if (!disposed && version === sessionVersion) {
+        await checkSessionError(error)
+        if (!disposed) actionError.value = '状态保存未完成，请重试。'
+      }
     } finally {
-      if (!disposed) updatingId.value = null
+      if (!disposed && version === sessionVersion) updatingId.value = null
     }
   }
 
@@ -196,22 +226,37 @@ export function useMoments() {
       link.remove()
       setTimeout(() => URL.revokeObjectURL(url), 0)
       notice.value = `已导出 ${items.length} 条记录。`
-    } catch {
-      if (!disposed && version === sessionVersion) actionError.value = '备份导出失败，请稍后重试。'
+    } catch (error) {
+      if (!disposed && version === sessionVersion) {
+        await checkSessionError(error)
+        if (!disposed) actionError.value = '备份导出失败，请稍后重试。'
+      }
     } finally {
-      if (!disposed) exporting.value = false
+      if (!disposed && version === sessionVersion) exporting.value = false
     }
   }
 
   onMounted(async () => {
     if (!isConfigured) return
-    await initAuth()
+    window.addEventListener('focus', refreshOnFocus)
+    window.addEventListener('pageshow', refreshOnRestore)
+    window.addEventListener('storage', syncAuth)
+    const callback = new URL(window.location.href)
+    if (callback.searchParams.has('auth_error')) {
+      actionError.value = '登录未完成，请重新尝试。'
+      callback.searchParams.delete('auth_error')
+      window.history.replaceState(window.history.state, '', callback.pathname + callback.search + callback.hash)
+    }
+    await refreshSession()
     if (disposed) return
-    void loadMore()
+    if (user.value) notifyAuthChange('login')
+    if (!moments.value.length) void loadMore()
   })
   onUnmounted(() => {
     disposed = true
-    unsubscribe?.()
+    window.removeEventListener('focus', refreshOnFocus)
+    window.removeEventListener('pageshow', refreshOnRestore)
+    window.removeEventListener('storage', syncAuth)
   })
 
   return {
